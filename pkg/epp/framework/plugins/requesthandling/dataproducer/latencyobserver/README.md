@@ -3,8 +3,8 @@
 **Type:** `latency-observer-producer-hub`
 
 A black-box observer that produces latency data for a black-box latency scorer.
-It tracks requests and responses and publishes a small latency snapshot of TTFT percentiles that the
-scorer components use.
+It tracks requests and responses and publishes two latency snapshots per endpoint, TTFT percentiles
+and time-per-output-token (TPOT) percentiles, that the scorer components use.
 It does not depend on polling data from the endpoints.
 
 ## Motivation
@@ -32,8 +32,9 @@ It builds on the request-control hooks and publishes statistics as a datalayer a
 |---|---|
 | `Produce` | Read and pin each candidate's in-flight load, before this request joins it |
 | `PreRequest` | Record the endpoint decision to enable capturing endpoint statistics |
-| `ResponseBody`, first chunk | Capture TTFT and append it to that endpoint's observation window |
-| `Dispatch` | Every `intervalDuration`, recompute the percentiles and publish |
+| `ResponseBody`, first chunk | Capture TTFT and append it to that endpoint's observation window; seed the per-stream progress record |
+| `ResponseBody`, later chunks | Capture the gap since the previous chunk, divided by the stream events it carried, as a per-token observation |
+| `Dispatch` | Every `intervalDuration`, recompute the percentiles and publish both snapshots |
 
 The latency producer reads the in-flight request count from the `inflight-load-producer`'s counters.
 The count is read in `Produce` rather than `PreRequest` so it reflects the load captured during the
@@ -62,7 +63,8 @@ is rejected because this dispatcher publishes its own state rather than sourcing
 
 A time-to-first-token exists only when the response arrives in chunks. If the whole body comes back
 at once its latency covers prefill plus every decode step, which sits far above the real TTFT, so it
-is discarded rather than recorded.
+is discarded rather than recorded. The same holds for per-token gaps: a single-chunk response has
+no gap between chunks to measure.
 
 A deployment whose responses are not streamed therefore produces no observations, every endpoint
 stays cold, and the scorer scores them all equally. That is correct, but it means the plugin
@@ -94,6 +96,23 @@ All three are published as one snapshot once per `intervalDuration`, so no reque
 An endpoint that goes quiet ages its window out rather than freezing on stale anchors, while its
 long-term baseline survives the lull untouched.
 
+The TPOT snapshot applies the same machinery to per-token observations: each response chunk after
+the first contributes the time since the previous chunk divided by the stream events it carried,
+tagged with the in-flight load at the request's dispatch. The floor, anchors and calibration gates
+are computed identically over the token-gap window and published under
+`TPOTPercentilesDataKey`.
+
+Because a long streaming response contributes one observation per chunk rather than one per
+request, the token-gap window fills faster and the same `windowSize` and `maxRequests` cover less
+traffic than the TTFT window does. A workload dominated by few long requests can therefore see its
+TPOT anchors dominated by those requests' gaps.
+
+The gap is divided by the stream events the chunk carried, not by a token count. Protocol events
+(role deltas, finish reasons, usage-only events, lifecycle events) inflate that number and a server
+that batches tokens into one event deflates it, so the result is normalized time per output token in
+the sense the `normalized-time-per-output-token` metric uses, not a measured token interval. A parser
+that counts no stream events produces no TPOT observations at all.
+
 ## Load confidence
 
 A percentile over a handful of requests is noise, so `minRequests` gates the snapshot twice: the
@@ -120,6 +139,11 @@ counts and the threshold travel in the snapshot, so the scorer needs no paramete
 `CalibrationThreshold` separates the published field from the `minRequests` parameter it copies: the
 parameter configures the threshold, the field carries it to consumers.
 
+The TPOT snapshot (`TPOTPercentilesDataKey`) carries the same field set over the token-gap window:
+`FloorTPOT`, `WindowFloorTPOT`, `LowLoadTPOT`, `TypicalLoadTPOT`, `InflightAtLowLoad`,
+`InflightAtTypicalLoad`, `RecentRequestCount`, `Observations` and `CalibrationThreshold`, with the
+same semantics.
+
 ## Parameters
 
 | Parameter | Default | Description | Tuning |
@@ -130,7 +154,7 @@ parameter configures the threshold, the field carries it to consumers.
 | `minRequests` | 10 | Observations before an anchor is calibrated; published as `CalibrationThreshold`. Must be `<= maxRequests` | Lower so new endpoints get traffic sooner, at the cost of noisier data |
 | `lowPercentile` | 25 | Low-load anchor percentile, sets `LowLoadTTFT` / `InflightAtLowLoad` | Leave alone unless the latency curve bends somewhere unusual |
 | `typicalPercentile` | 50 | Typical-load anchor percentile, sets `TypicalLoadTTFT` / `InflightAtTypicalLoad`. Must satisfy `0 < low < typical < 100` | As above |
-| `windowSize` | 5000 | Ring buffer capacity per endpoint, allocated up front (~200 KB) | Lower to cut per-endpoint memory; keep `>= maxRequests` |
+| `windowSize` | 5000 | Ring buffer capacity per endpoint and per snapshot (TTFT and TPOT each get one), allocated up front (~200 KB each) | Lower to cut per-endpoint memory; keep `>= maxRequests` |
 | `bucketDuration` | 1m | Window for each floor-history entry's P10 | Keep `<= maxObservationAge`; with `bucketHistorySize`, sets how far back the floor remembers |
 | `bucketHistorySize` | 1000 | Per-bucket P10s kept for the floor. Must be >= 2 | Lower to let the floor forgive an endpoint that became permanently slower |
 | `inFlightLoadProducerName` | "" | Which `inflight-load-producer` instance to read. Empty uses the default | n/a |

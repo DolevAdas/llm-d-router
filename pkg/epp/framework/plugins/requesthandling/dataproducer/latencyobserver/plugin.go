@@ -55,6 +55,10 @@ const (
 	// inflightStateKey names the per-request in-flight readings Produce takes
 	// for every candidate, which PreRequest narrows to the winner.
 	inflightStateKey = fwkplugin.StateKey("inflight-at-dispatch")
+
+	// streamProgressStateKey names the per-request stream position the TPOT
+	// observations are computed from.
+	streamProgressStateKey = fwkplugin.StateKey("stream-progress")
 )
 
 var (
@@ -179,8 +183,9 @@ type Observer struct {
 	PluginState *fwkplugin.PluginState
 	cfg         resolvedConfig
 
-	percentilesDataKey  fwkplugin.DataKey // what this producer publishes
-	inFlightLoadDataKey fwkplugin.DataKey // the live in-flight signal it reads
+	percentilesDataKey     fwkplugin.DataKey // the TTFT summary this producer publishes
+	tpotPercentilesDataKey fwkplugin.DataKey // the TPOT summary this producer publishes
+	inFlightLoadDataKey    fwkplugin.DataKey // the live in-flight signal it reads
 
 	// mu guards the map itself. Per-endpoint mutation takes that endpoint's own
 	// lock, so a slow update never blocks another endpoint. Lock order is always
@@ -207,6 +212,19 @@ type endpointState struct {
 	// Read by the scorer through the DynamicAttribute closure. Nil until the
 	// first flush, which reads as cold.
 	published atomic.Pointer[attrlatency.TTFTPercentiles]
+
+	// The TPOT twin of the fields above. Its tracker receives one observation
+	// per response chunk rather than one per request, so the same window size
+	// covers less wall time; see README.md.
+	tpotTracker     *slidingWindowTracker
+	tpotBucketStart time.Time
+	tpotBucketP10s  []float64
+	tpotFloor       float64
+
+	tpotObservations int64
+	lastTPOT         float64
+
+	tpotPublished atomic.Pointer[attrlatency.TPOTPercentiles]
 }
 
 // LatencyObserverFactory builds an Observer. The recompute is driven by the
@@ -241,12 +259,13 @@ func NewObserver(ctx context.Context, name string, cfg Config) (*Observer, error
 		return nil, err
 	}
 	return &Observer{
-		typedName:           fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
-		PluginState:         fwkplugin.NewPluginState(ctx),
-		cfg:                 resolved,
-		percentilesDataKey:  attrlatency.TTFTPercentilesDataKey.WithNonEmptyProducerName(name),
-		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		state:               map[string]*endpointState{},
+		typedName:              fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
+		PluginState:            fwkplugin.NewPluginState(ctx),
+		cfg:                    resolved,
+		percentilesDataKey:     attrlatency.TTFTPercentilesDataKey.WithNonEmptyProducerName(name),
+		tpotPercentilesDataKey: attrlatency.TPOTPercentilesDataKey.WithNonEmptyProducerName(name),
+		inFlightLoadDataKey:    attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		state:                  map[string]*endpointState{},
 	}, nil
 }
 
@@ -300,7 +319,16 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 				return nil
 			},
 		})
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.tpotPercentilesDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+			Get: func() fwkdl.Cloneable {
+				if snapshot := state.tpotPublished.Load(); snapshot != nil {
+					return snapshot
+				}
+				return nil
+			},
+		})
 		logger.Info("Attached TTFT percentiles attribute", "key", p.percentilesDataKey.String(), "endpoint", id)
+		logger.Info("Attached TPOT percentiles attribute", "key", p.tpotPercentilesDataKey.String(), "endpoint", id)
 	}
 	return nil
 }
@@ -319,7 +347,10 @@ func (p *Observer) stateFor(endpointID string) *endpointState {
 	if state, ok = p.state[endpointID]; ok {
 		return state
 	}
-	state = &endpointState{tracker: newSlidingWindowTracker(p.cfg.windowSize)}
+	state = &endpointState{
+		tracker:     newSlidingWindowTracker(p.cfg.windowSize),
+		tpotTracker: newSlidingWindowTracker(p.cfg.windowSize),
+	}
 	p.state[endpointID] = state
 	return state
 }
@@ -351,6 +382,21 @@ func (p *Observer) record(endpointID string, ttftSeconds float64, inflightAtDisp
 	return true
 }
 
+// recordTpot stores one per-token-gap observation for an endpoint and reports
+// whether the endpoint is still tracked.
+func (p *Observer) recordTpot(endpointID string, tpotSeconds float64, inflightAtDispatch int64, at time.Time) bool {
+	state, ok := p.lookup(endpointID)
+	if !ok {
+		return false
+	}
+	state.mu.Lock()
+	state.tpotTracker.add(tpotSeconds, inflightAtDispatch, at)
+	state.lastTPOT = tpotSeconds
+	state.tpotObservations++
+	state.mu.Unlock()
+	return true
+}
+
 type observerDebugState struct {
 	Endpoints      []endpointDebugState `json:"endpoints"`
 	TotalEndpoints int                  `json:"totalEndpoints"`
@@ -369,6 +415,15 @@ type endpointDebugState struct {
 	TypicalLoadTTFTSeconds float64 `json:"highTtftSeconds"`
 	InflightAtLowLoad      float64 `json:"inflightAtLow"`
 	InflightAtTypicalLoad  float64 `json:"inflightAtHigh"`
+
+	LastTPOTSeconds       float64 `json:"lastTpotSeconds"`
+	TPOTObservations      int64   `json:"tpotObservations"`
+	TPOTFloorSeconds      float64 `json:"tpotFloorSeconds"`
+	TPOTRecentCount       int     `json:"tpotRecentN"`
+	LowLoadTPOTSeconds    float64 `json:"lowTpotSeconds"`
+	TypicalTPOTSeconds    float64 `json:"highTpotSeconds"`
+	TPOTInflightAtLow     float64 `json:"tpotInflightAtLow"`
+	TPOTInflightAtTypical float64 `json:"tpotInflightAtHigh"`
 }
 
 // DumpState implements [fwkplugin.StateDumper] for /debug/plugins/state.
@@ -392,6 +447,8 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 			LastTTFTSeconds:        state.lastTTFT,
 			LastInflightAtDispatch: state.lastInflightAtDispatch,
 			Observations:           state.observations,
+			LastTPOTSeconds:        state.lastTPOT,
+			TPOTObservations:       state.tpotObservations,
 		}
 		state.mu.Unlock()
 
@@ -402,6 +459,14 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 			entry.TypicalLoadTTFTSeconds = snapshot.TypicalLoadTTFT
 			entry.InflightAtLowLoad = snapshot.InflightAtLowLoad
 			entry.InflightAtTypicalLoad = snapshot.InflightAtTypicalLoad
+		}
+		if snapshot := state.tpotPublished.Load(); snapshot != nil {
+			entry.TPOTFloorSeconds = snapshot.Floor()
+			entry.TPOTRecentCount = snapshot.RecentRequestCount
+			entry.LowLoadTPOTSeconds = snapshot.LowLoadTPOT
+			entry.TypicalTPOTSeconds = snapshot.TypicalLoadTPOT
+			entry.TPOTInflightAtLow = snapshot.InflightAtLowLoad
+			entry.TPOTInflightAtTypical = snapshot.InflightAtTypicalLoad
 		}
 		dump.Endpoints = append(dump.Endpoints, entry)
 	}

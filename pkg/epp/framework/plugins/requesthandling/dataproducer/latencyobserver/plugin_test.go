@@ -126,19 +126,28 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 			Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint,
 		}))
 
-		// The attribute is present, but resolves to nothing: no snapshot yet.
+		// Both attributes are present, but resolve to nothing: no snapshot yet.
 		_, ok := endpoint.GetAttributes().Get(p.percentilesDataKey)
 		assert.False(t, ok, "an endpoint with no snapshot must read as cold")
+		_, ok = endpoint.GetAttributes().Get(p.tpotPercentilesDataKey)
+		assert.False(t, ok, "an endpoint with no TPOT snapshot must read as cold")
 
-		// Publishing makes the same closure resolve, with no further write to
+		// Publishing makes the same closures resolve, with no further write to
 		// the attribute map.
 		p.stateFor("default/a").published.Store(&attrlatency.TTFTPercentiles{FloorTTFT: 0.2, Observations: 50, CalibrationThreshold: 10})
+		p.stateFor("default/a").tpotPublished.Store(&attrlatency.TPOTPercentiles{FloorTPOT: 0.02, Observations: 50, CalibrationThreshold: 10})
 
 		raw, ok := endpoint.GetAttributes().Get(p.percentilesDataKey)
 		require.True(t, ok)
 		snapshot, ok := raw.(*attrlatency.TTFTPercentiles)
 		require.True(t, ok)
 		assert.InDelta(t, 0.2, snapshot.Floor(), 1e-9)
+
+		raw, ok = endpoint.GetAttributes().Get(p.tpotPercentilesDataKey)
+		require.True(t, ok)
+		tpotSnapshot, ok := raw.(*attrlatency.TPOTPercentiles)
+		require.True(t, ok)
+		assert.InDelta(t, 0.02, tpotSnapshot.Floor(), 1e-9)
 	})
 
 	t.Run("the attribute tracks later snapshots", func(t *testing.T) {
@@ -240,6 +249,8 @@ func TestDumpState(t *testing.T) {
 	p.record("default/busy", 0.5, 3, time.Now())
 	p.record("default/busy", 0.6, 4, time.Now())
 	p.record("default/quiet", 0.2, 0, time.Now())
+	p.recordTpot("default/busy", 0.02, 3, time.Now())
+	p.recordTpot("default/busy", 0.03, 4, time.Now())
 
 	raw, err := p.DumpState()
 	require.NoError(t, err)
@@ -256,6 +267,8 @@ func TestDumpState(t *testing.T) {
 	assert.Equal(t, int64(2), dump.Endpoints[0].Observations)
 	assert.InDelta(t, 0.6, dump.Endpoints[0].LastTTFTSeconds, 1e-9)
 	assert.Equal(t, int64(4), dump.Endpoints[0].LastInflightAtDispatch)
+	assert.Equal(t, int64(2), dump.Endpoints[0].TPOTObservations)
+	assert.InDelta(t, 0.03, dump.Endpoints[0].LastTPOTSeconds, 1e-9)
 
 	assert.Equal(t, "default/quiet", dump.Endpoints[1].Endpoint)
 	assert.Equal(t, int64(1), dump.Endpoints[1].Observations)

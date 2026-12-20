@@ -60,6 +60,8 @@ func (p *Observer) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 func (p *Observer) publish(ctx context.Context, id string, state *endpointState, now time.Time) {
 	snapshot := state.flush(now, p.cfg)
 	state.published.Store(snapshot)
+	tpotSnapshot := state.flushTpot(now, p.cfg)
+	state.tpotPublished.Store(tpotSnapshot)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		debugLogger.Info("ttft-percentiles published",
@@ -73,6 +75,17 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState,
 			"recentRequestCount", snapshot.RecentRequestCount,
 			"observations", snapshot.Observations,
 			"calibrationThreshold", snapshot.CalibrationThreshold)
+		debugLogger.Info("tpot-percentiles published",
+			"endpoint", id,
+			"floorSeconds", tpotSnapshot.Floor(),
+			"longTermFloorSeconds", tpotSnapshot.FloorTPOT,
+			"lowLoadSeconds", tpotSnapshot.LowLoadTPOT,
+			"typicalLoadSeconds", tpotSnapshot.TypicalLoadTPOT,
+			"inflightAtLowLoad", tpotSnapshot.InflightAtLowLoad,
+			"inflightAtTypicalLoad", tpotSnapshot.InflightAtTypicalLoad,
+			"recentRequestCount", tpotSnapshot.RecentRequestCount,
+			"observations", tpotSnapshot.Observations,
+			"calibrationThreshold", tpotSnapshot.CalibrationThreshold)
 	}
 }
 
@@ -125,4 +138,51 @@ func (s *endpointState) rollBucket(now time.Time, cfg resolvedConfig) {
 		s.floor = percentileFloat64(s.bucketP10s, 0.10)
 	}
 	s.bucketStart = now
+}
+
+// flushTpot recomputes one endpoint's TPOT snapshot from the token-gap window,
+// mirroring flush: the same short window, anchors and floor machinery, over
+// per-token-gap observations rather than per-request TTFTs.
+func (s *endpointState) flushTpot(now time.Time, cfg resolvedConfig) *attrlatency.TPOTPercentiles {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	short := s.tpotTracker.window(now, cfg.maxObservationAge, cfg.maxRequests)
+	snapshot := &attrlatency.TPOTPercentiles{
+		RecentRequestCount:   len(short),
+		Observations:         s.tpotObservations,
+		CalibrationThreshold: cfg.minRequests,
+	}
+	if len(short) > 0 {
+		snapshot.WindowFloorTPOT = percentileOf(short, 0.10)
+		snapshot.LowLoadTPOT = percentileOf(short, cfg.lowPercentile)
+		snapshot.TypicalLoadTPOT = percentileOf(short, cfg.typicalPercentile)
+		snapshot.InflightAtLowLoad = bandInflight(short, cfg.lowPercentile)
+		snapshot.InflightAtTypicalLoad = bandInflight(short, cfg.typicalPercentile)
+	}
+
+	s.rollTpotBucket(now, cfg)
+	snapshot.FloorTPOT = s.tpotFloor
+	return snapshot
+}
+
+// rollTpotBucket is rollBucket over the token-gap window. Caller must hold s.mu.
+func (s *endpointState) rollTpotBucket(now time.Time, cfg resolvedConfig) {
+	if s.tpotBucketStart.IsZero() {
+		s.tpotBucketStart = now
+		return
+	}
+	if now.Sub(s.tpotBucketStart) < cfg.bucketDuration {
+		return
+	}
+
+	if bucket := s.tpotTracker.window(now, cfg.bucketDuration, 0); len(bucket) > 0 {
+		s.tpotBucketP10s = append(s.tpotBucketP10s, percentileOf(bucket, 0.10))
+		sort.Float64s(s.tpotBucketP10s)
+		if len(s.tpotBucketP10s) > cfg.bucketHistorySize {
+			s.tpotBucketP10s = dropMax(s.tpotBucketP10s)
+		}
+		s.tpotFloor = percentileFloat64(s.tpotBucketP10s, 0.10)
+	}
+	s.tpotBucketStart = now
 }

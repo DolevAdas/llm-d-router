@@ -129,6 +129,64 @@ func TestFlush(t *testing.T) {
 	})
 }
 
+// TestFlushTpot mirrors TestFlush over the token-gap window: the same anchors,
+// floor and calibration semantics must hold for per-token gaps.
+func TestFlushTpot(t *testing.T) {
+	now := time.Now()
+
+	t.Run("publishes the load anchors from the short window", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
+		p.stateFor(testEndpointID)
+		// TPOT rises with the in-flight count the request was dispatched at.
+		for i := range 10 {
+			p.recordTpot(testEndpointID, 0.01+float64(i)*0.01, int64(i), now.Add(time.Duration(i)*time.Millisecond))
+		}
+
+		flushAt(p, now.Add(time.Second))
+
+		s := p.stateFor(testEndpointID).tpotPublished.Load()
+		require.NotNil(t, s)
+		assert.Equal(t, 10, s.RecentRequestCount)
+		assert.Equal(t, 4, s.CalibrationThreshold)
+		assert.Less(t, s.LowLoadTPOT, s.TypicalLoadTPOT, "P25 must sit below P50")
+		assert.Less(t, s.InflightAtLowLoad, s.InflightAtTypicalLoad, "the faster band must be less loaded")
+	})
+
+	t.Run("the floor arrives only once a bucket closes", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
+		p.stateFor(testEndpointID)
+		for i := range 10 {
+			tpot := 0.1
+			if i < 2 {
+				tpot = 0.01 // a fast tail the floor must follow
+			}
+			p.recordTpot(testEndpointID, tpot, 1, now.Add(time.Duration(i)*time.Millisecond))
+		}
+
+		flushAt(p, now) // starts the bucket clock
+		assert.Zero(t, p.stateFor(testEndpointID).tpotPublished.Load().FloorTPOT)
+
+		flushAt(p, now.Add(time.Second))
+		s := p.stateFor(testEndpointID).tpotPublished.Load()
+		assert.Greater(t, s.FloorTPOT, 0.0)
+		assert.Less(t, s.FloorTPOT, 0.1, "tracks the fast gaps, not the bulk")
+	})
+
+	t.Run("Floor withholds the value below minRequests", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig()) // minRequests 4
+		p.stateFor(testEndpointID)
+		for i := range 2 {
+			p.recordTpot(testEndpointID, 0.01, 1, now.Add(time.Duration(i)*time.Millisecond))
+		}
+		flushAt(p, now)
+		flushAt(p, now.Add(time.Second))
+
+		s := p.stateFor(testEndpointID).tpotPublished.Load()
+		assert.Greater(t, s.FloorTPOT, 0.0, "the raw floor is computed")
+		assert.Zero(t, s.Floor(), "but Floor() withholds it")
+	})
+}
+
 // The datalayer drives the recompute: one Dispatch per endpoint publishes that
 // endpoint's snapshot, and the plugin accepts no extractors.
 func TestDispatch(t *testing.T) {

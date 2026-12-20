@@ -67,9 +67,12 @@ func (m inflightAtDispatch) Clone() fwkplugin.StateData {
 	return cp
 }
 
-// Produces declares the percentile snapshot this producer publishes.
+// Produces declares the percentile snapshots this producer publishes.
 func (p *Observer) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{p.percentilesDataKey: attrlatency.TTFTPercentiles{}}
+	return map[fwkplugin.DataKey]any{
+		p.percentilesDataKey:     attrlatency.TTFTPercentiles{},
+		p.tpotPercentilesDataKey: attrlatency.TPOTPercentiles{},
+	}
 }
 
 // Consumes declares the in-flight load as Required, so the DAG runs
@@ -152,10 +155,30 @@ func (p *Observer) pinnedInflight(requestID, endpointID string) int64 {
 	return pinned[endpointID]
 }
 
-// ResponseBody turns the first response chunk into a TTFT observation and
-// releases the dispatch record when the stream ends. The first chunk of a
-// stream is not the final chunk, so this runs on the director's async
-// response-body queue rather than in front of Envoy.
+// streamProgress tracks where a response stream stands, so each chunk after
+// the first can be turned into a per-token-gap observation. It lives in
+// PluginState beside the dispatch record and is rewritten on every chunk.
+type streamProgress struct {
+	endpointID  string
+	inflight    int64
+	lastEventAt time.Time
+	lastEvents  int
+}
+
+// Clone implements [fwkplugin.StateData].
+func (s *streamProgress) Clone() fwkplugin.StateData {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// ResponseBody turns the first response chunk into a TTFT observation, the
+// gaps between later chunks into per-token-gap observations, and releases the
+// per-request state when the stream ends. The first chunk of a stream is not
+// the final chunk, so this runs on the director's async response-body queue
+// rather than in front of Envoy.
 func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
 	if request == nil || response == nil || request.RequestID == "" || p.PluginState == nil {
@@ -163,9 +186,73 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 	}
 	if response.StartOfStream {
 		p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream)
+		p.startStreamProgress(request.RequestID, response.StreamedEvents)
+	}
+	if !response.StartOfStream {
+		p.observeTokenGap(ctx, request.RequestID, response.StreamedEvents)
 	}
 	if response.EndOfStream {
 		p.PluginState.Delete(request.RequestID)
+	}
+}
+
+// startStreamProgress seeds the per-stream record once the TTFT chunk is seen.
+// A stream whose first chunk is also its last seeds nothing: it has no token
+// gap to measure.
+func (p *Observer) startStreamProgress(requestID string, events int) {
+	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
+	if err != nil {
+		return
+	}
+	p.PluginState.Write(requestID, streamProgressStateKey, &streamProgress{
+		endpointID:  dispatch.endpointID,
+		inflight:    dispatch.inflight,
+		lastEventAt: time.Now(),
+		lastEvents:  events,
+	})
+}
+
+// observeTokenGap records the per-token gap covered by this chunk: the time
+// since the previous chunk divided by how many stream events arrived in it.
+// Events approximate tokens rather than counting them, so the gap is normalized
+// the same way the normalized-time-per-output-token metric is; see README.md.
+// Chunks that carry no new events advance nothing and record nothing, and the
+// final chunk's gap is kept, since the tokens it carries were decoded at the
+// endpoint's current rate.
+func (p *Observer) observeTokenGap(ctx context.Context, requestID string, events int) {
+	progress, err := fwkplugin.ReadPluginStateKey[*streamProgress](p.PluginState, requestID, streamProgressStateKey)
+	if err != nil {
+		// The stream's first chunk was never seen, so there is no baseline.
+		return
+	}
+	now := time.Now()
+	delta := events - progress.lastEvents
+	if delta <= 0 {
+		return
+	}
+	tpot := now.Sub(progress.lastEventAt).Seconds() / float64(delta)
+
+	// The next chunk must read this chunk's baseline; Write replaces the record
+	// rather than mutating the struct the map still holds.
+	p.PluginState.Write(requestID, streamProgressStateKey, &streamProgress{
+		endpointID:  progress.endpointID,
+		inflight:    progress.inflight,
+		lastEventAt: now,
+		lastEvents:  events,
+	})
+
+	if tpot <= 0 {
+		return
+	}
+	recorded := p.recordTpot(progress.endpointID, tpot, progress.inflight, now)
+	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+		if !recorded {
+			debugLogger.Info("Dropped TPOT observation for a deleted endpoint", "requestID", requestID,
+				"endpoint", progress.endpointID)
+			return
+		}
+		debugLogger.Info("tpot-observation", "requestID", requestID, "endpoint", progress.endpointID,
+			"tpotSeconds", tpot, "events", delta, "inflightAtDispatch", progress.inflight)
 	}
 }
 

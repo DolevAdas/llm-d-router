@@ -60,6 +60,14 @@ func resultFor(endpoint fwksched.Endpoint) *fwksched.SchedulingResult {
 	}
 }
 
+func TestProduces(t *testing.T) {
+	p := newObserver(t)
+
+	produced := p.Produces()
+	assert.Contains(t, produced, p.percentilesDataKey)
+	assert.Contains(t, produced, p.tpotPercentilesDataKey, "the scorer's TPOT half reads this key")
+}
+
 func TestProduce(t *testing.T) {
 	ctx := context.Background()
 
@@ -240,5 +248,97 @@ func TestResponseBody(t *testing.T) {
 
 		_, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		assert.Error(t, err, "dispatch record must not outlive the request")
+	})
+}
+
+// TestResponseBodyTPOT covers the per-token-gap observations the scorer's TPOT
+// half reads. The gaps are timed between hook calls, so the tests seed the
+// stream progress at a controlled instant, exactly as the TTFT tests seed the
+// dispatch time.
+func TestResponseBodyTPOT(t *testing.T) {
+	ctx := context.Background()
+
+	// seedProgress primes a request as if its first chunk had been seen at at,
+	// carrying events stream events so far.
+	seedProgress := func(p *Observer, at time.Time, events int) {
+		p.stateFor(testEndpointID)
+		p.PluginState.Write("req-1", streamProgressStateKey, &streamProgress{
+			endpointID: testEndpointID, inflight: 6, lastEventAt: at, lastEvents: events,
+		})
+	}
+
+	t.Run("a later chunk records the per-token gap", func(t *testing.T) {
+		p := newObserver(t)
+		seedProgress(p, time.Now().Add(-250*time.Millisecond), 1)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StreamedEvents: 2}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		assert.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 0.25, state.lastTPOT, 0.15)
+	})
+
+	t.Run("a chunk carrying several events normalizes the gap", func(t *testing.T) {
+		p := newObserver(t)
+		seedProgress(p, time.Now().Add(-400*time.Millisecond), 1)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StreamedEvents: 5}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		assert.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 0.1, state.lastTPOT, 0.05, "400ms over 4 new events is 100ms per token")
+	})
+
+	t.Run("a chunk with no new events records nothing and keeps the baseline", func(t *testing.T) {
+		p := newObserver(t)
+		at := time.Now().Add(-250 * time.Millisecond)
+		seedProgress(p, at, 3)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StreamedEvents: 3}, nil)
+
+		assert.Zero(t, p.stateFor(testEndpointID).tpotObservations)
+		progress, err := fwkplugin.ReadPluginStateKey[*streamProgress](p.PluginState, "req-1", streamProgressStateKey)
+		require.NoError(t, err)
+		assert.Equal(t, at, progress.lastEventAt, "the baseline must be untouched")
+	})
+
+	t.Run("a stream whose first chunk was never seen records nothing", func(t *testing.T) {
+		p := newObserver(t)
+		p.stateFor(testEndpointID)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StreamedEvents: 2}, nil)
+
+		assert.Zero(t, p.stateFor(testEndpointID).tpotObservations)
+	})
+
+	t.Run("the first chunk seeds the progress from the dispatch record", func(t *testing.T) {
+		p := newObserver(t)
+		p.stateFor(testEndpointID)
+		p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
+			endpointID: testEndpointID, inflight: 6, dispatchedAt: time.Now(),
+		})
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StartOfStream: true, StreamedEvents: 1}, nil)
+
+		progress, err := fwkplugin.ReadPluginStateKey[*streamProgress](p.PluginState, "req-1", streamProgressStateKey)
+		require.NoError(t, err)
+		assert.Equal(t, testEndpointID, progress.endpointID)
+		assert.Equal(t, int64(6), progress.inflight)
+		assert.Equal(t, 1, progress.lastEvents)
+		assert.Zero(t, p.stateFor(testEndpointID).tpotObservations, "the first chunk is the TTFT, not a token gap")
+	})
+
+	t.Run("end of stream releases the progress record", func(t *testing.T) {
+		p := newObserver(t)
+		seedProgress(p, time.Now(), 1)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{EndOfStream: true, StreamedEvents: 2}, nil)
+
+		_, err := fwkplugin.ReadPluginStateKey[*streamProgress](p.PluginState, "req-1", streamProgressStateKey)
+		assert.Error(t, err, "progress record must not outlive the request")
 	})
 }
