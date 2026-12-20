@@ -102,6 +102,9 @@ tagged with the in-flight load at the request's dispatch. The floor, anchors and
 are computed identically over the token-gap window and published under
 `TPOTPercentilesDataKey`.
 
+Each endpoint holds two ring buffers, one per snapshot, so enabling this producer costs roughly
+twice the memory the TTFT snapshot alone would, and `windowSize` sizes both.
+
 Because a long streaming response contributes one observation per chunk rather than one per
 request, the token-gap window fills faster and the same `windowSize` and `maxRequests` cover less
 traffic than the TTFT window does. A workload dominated by few long requests can therefore see its
@@ -141,8 +144,9 @@ parameter configures the threshold, the field carries it to consumers.
 
 The TPOT snapshot (`TPOTPercentilesDataKey`) carries the same field set over the token-gap window:
 `FloorTPOT`, `WindowFloorTPOT`, `LowLoadTPOT`, `TypicalLoadTPOT`, `InflightAtLowLoad`,
-`InflightAtTypicalLoad`, `RecentRequestCount`, `Observations` and `CalibrationThreshold`, with the
-same semantics.
+`InflightAtTypicalLoad`, `RecentObservationCount`, `Observations` and `CalibrationThreshold`, with the
+same semantics. `RecentObservationCount` is named for observations rather than requests because one
+streaming response contributes one per chunk.
 
 ## Parameters
 

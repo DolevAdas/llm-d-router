@@ -27,7 +27,9 @@ import (
 var TPOTPercentilesDataKey = plugin.NewDataKey("TPOTPercentilesDataKey", observerconstants.LatencyObserverProducerType)
 
 // TPOTPercentiles summarises an endpoint's recent time-per-output-token
-// distribution. All TPOT values are in seconds per token.
+// distribution. Values are seconds per stream event: the response body is not
+// parsed here, so a token gap is measured in the events a chunk carried, which
+// approximate tokens rather than counting them. See README.md.
 //
 // The current in-flight count is deliberately not a field: the scorer reads it
 // live from the InFlightLoad attribute, so its prediction reflects the load
@@ -48,13 +50,14 @@ type TPOTPercentiles struct {
 	InflightAtTypicalLoad float64
 
 	// Token-gap observations in the short window; gates whether the load
-	// anchors are trusted.
-	RecentRequestCount int
+	// anchors are trusted. Named for observations rather than requests because
+	// one streaming response contributes several.
+	RecentObservationCount int
 	// Cumulative count feeding the floor, so an endpoint that has already
 	// calibrated does not read cold again after going briefly idle.
 	Observations int64
 	// Threshold copied from the producer's minRequests, so consumers need no
-	// separate parameter to interpret RecentRequestCount and Observations.
+	// separate parameter to interpret RecentObservationCount and Observations.
 	CalibrationThreshold int
 }
 

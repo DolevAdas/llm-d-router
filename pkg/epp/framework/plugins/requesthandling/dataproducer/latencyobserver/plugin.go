@@ -462,7 +462,7 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 		}
 		if snapshot := state.tpotPublished.Load(); snapshot != nil {
 			entry.TPOTFloorSeconds = snapshot.Floor()
-			entry.TPOTRecentCount = snapshot.RecentRequestCount
+			entry.TPOTRecentCount = snapshot.RecentObservationCount
 			entry.LowLoadTPOTSeconds = snapshot.LowLoadTPOT
 			entry.TypicalTPOTSeconds = snapshot.TypicalLoadTPOT
 			entry.TPOTInflightAtLow = snapshot.InflightAtLowLoad

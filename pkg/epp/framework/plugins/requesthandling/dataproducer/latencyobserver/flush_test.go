@@ -146,7 +146,7 @@ func TestFlushTpot(t *testing.T) {
 
 		s := p.stateFor(testEndpointID).tpotPublished.Load()
 		require.NotNil(t, s)
-		assert.Equal(t, 10, s.RecentRequestCount)
+		assert.Equal(t, 10, s.RecentObservationCount)
 		assert.Equal(t, 4, s.CalibrationThreshold)
 		assert.Less(t, s.LowLoadTPOT, s.TypicalLoadTPOT, "P25 must sit below P50")
 		assert.Less(t, s.InflightAtLowLoad, s.InflightAtTypicalLoad, "the faster band must be less loaded")

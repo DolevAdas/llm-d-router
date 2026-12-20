@@ -185,8 +185,11 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 		return
 	}
 	if response.StartOfStream {
-		p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream)
-		p.startStreamProgress(request.RequestID, response.StreamedEvents)
+		// One timestamp for both measurements, so the TTFT and the token-gap
+		// baseline cannot disagree about when the first chunk landed.
+		if at, recorded := p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream); recorded {
+			p.startStreamProgress(request.RequestID, response.StreamedEvents, at)
+		}
 	}
 	if !response.StartOfStream {
 		p.observeTokenGap(ctx, request.RequestID, response.StreamedEvents)
@@ -198,8 +201,8 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 
 // startStreamProgress seeds the per-stream record once the TTFT chunk is seen.
 // A stream whose first chunk is also its last seeds nothing: it has no token
-// gap to measure.
-func (p *Observer) startStreamProgress(requestID string, events int) {
+// gap to measure. at is the instant the first chunk was observed.
+func (p *Observer) startStreamProgress(requestID string, events int, at time.Time) {
 	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
 	if err != nil {
 		return
@@ -207,7 +210,7 @@ func (p *Observer) startStreamProgress(requestID string, events int) {
 	p.PluginState.Write(requestID, streamProgressStateKey, &streamProgress{
 		endpointID:  dispatch.endpointID,
 		inflight:    dispatch.inflight,
-		lastEventAt: time.Now(),
+		lastEventAt: at,
 		lastEvents:  events,
 	})
 }
@@ -256,19 +259,22 @@ func (p *Observer) observeTokenGap(ctx context.Context, requestID string, events
 	}
 }
 
-// observeFirstChunk records the TTFT for the request's dispatch record.
+// observeFirstChunk records the TTFT for the request's dispatch record and
+// returns the instant it observed, plus whether the token-gap baseline should be
+// seeded from it.
 //
 // A response whose first chunk is also its last is discarded: its latency is
 // end-to-end, which includes decode and sits far above the real TTFT, so
-// recording it would corrupt both the floor and the load anchors.
-func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endOfStream bool) {
+// recording it would corrupt both the floor and the load anchors. Such a
+// response also has no token gap to measure, so it seeds nothing.
+func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endOfStream bool) (at time.Time, observed bool) {
 	if endOfStream {
-		return
+		return time.Time{}, false
 	}
 	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
 	if err != nil {
 		// PreRequest was skipped, or the janitor already reaped the request.
-		return
+		return time.Time{}, false
 	}
 
 	now := time.Now()
@@ -279,9 +285,10 @@ func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endO
 		if !recorded {
 			debugLogger.Info("Dropped TTFT observation for a deleted endpoint", "requestID", requestID,
 				"endpoint", dispatch.endpointID)
-			return
+			return now, false
 		}
 		debugLogger.Info("ttft-observation", "requestID", requestID, "endpoint", dispatch.endpointID,
 			"ttftSeconds", ttft, "inflightAtDispatch", dispatch.inflight)
 	}
+	return now, recorded
 }

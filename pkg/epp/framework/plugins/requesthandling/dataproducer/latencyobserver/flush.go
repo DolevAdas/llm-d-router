@@ -77,13 +77,13 @@ func (p *Observer) publish(ctx context.Context, id string, state *endpointState,
 			"calibrationThreshold", snapshot.CalibrationThreshold)
 		debugLogger.Info("tpot-percentiles published",
 			"endpoint", id,
-			"floorSeconds", tpotSnapshot.Floor(),
-			"longTermFloorSeconds", tpotSnapshot.FloorTPOT,
-			"lowLoadSeconds", tpotSnapshot.LowLoadTPOT,
-			"typicalLoadSeconds", tpotSnapshot.TypicalLoadTPOT,
+			"floorSecondsPerToken", tpotSnapshot.Floor(),
+			"longTermFloorSecondsPerToken", tpotSnapshot.FloorTPOT,
+			"lowLoadSecondsPerToken", tpotSnapshot.LowLoadTPOT,
+			"typicalLoadSecondsPerToken", tpotSnapshot.TypicalLoadTPOT,
 			"inflightAtLowLoad", tpotSnapshot.InflightAtLowLoad,
 			"inflightAtTypicalLoad", tpotSnapshot.InflightAtTypicalLoad,
-			"recentRequestCount", tpotSnapshot.RecentRequestCount,
+			"recentObservationCount", tpotSnapshot.RecentObservationCount,
 			"observations", tpotSnapshot.Observations,
 			"calibrationThreshold", tpotSnapshot.CalibrationThreshold)
 	}
@@ -149,9 +149,9 @@ func (s *endpointState) flushTpot(now time.Time, cfg resolvedConfig) *attrlatenc
 
 	short := s.tpotTracker.window(now, cfg.maxObservationAge, cfg.maxRequests)
 	snapshot := &attrlatency.TPOTPercentiles{
-		RecentRequestCount:   len(short),
-		Observations:         s.tpotObservations,
-		CalibrationThreshold: cfg.minRequests,
+		RecentObservationCount: len(short),
+		Observations:           s.tpotObservations,
+		CalibrationThreshold:   cfg.minRequests,
 	}
 	if len(short) > 0 {
 		snapshot.WindowFloorTPOT = percentileOf(short, 0.10)

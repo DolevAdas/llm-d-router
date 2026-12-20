@@ -341,4 +341,36 @@ func TestResponseBodyTPOT(t *testing.T) {
 		_, err := fwkplugin.ReadPluginStateKey[*streamProgress](p.PluginState, "req-1", streamProgressStateKey)
 		assert.Error(t, err, "progress record must not outlive the request")
 	})
+
+	// The last chunk's gap is a real decode interval, so it must be recorded even
+	// though the same call then releases the state. Guards the order of those two.
+	t.Run("the end-of-stream chunk's own gap is recorded", func(t *testing.T) {
+		p := newObserver(t)
+		seedProgress(p, time.Now().Add(-200*time.Millisecond), 4)
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{EndOfStream: true, StreamedEvents: 5}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		assert.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 0.2, state.lastTPOT, 0.1)
+	})
+
+	// A response delivered in one piece has no gap between chunks, and its first
+	// chunk is also its last, so nothing is seeded and nothing is recorded.
+	t.Run("a single-chunk response produces no token gap", func(t *testing.T) {
+		p := newObserver(t)
+		p.stateFor(testEndpointID)
+		p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
+			endpointID: testEndpointID, inflight: 6, dispatchedAt: time.Now(),
+		})
+
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{StartOfStream: true, EndOfStream: true, StreamedEvents: 1}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		assert.Zero(t, state.tpotObservations)
+	})
 }
