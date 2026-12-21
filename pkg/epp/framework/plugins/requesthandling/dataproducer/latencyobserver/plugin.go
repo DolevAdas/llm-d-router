@@ -224,6 +224,11 @@ type endpointState struct {
 	tpotObservations int64
 	lastTPOT         float64
 
+	// Exact-denominator twin: one observation per completed request, measured
+	// with the output-token count the response reported. Never mixed into
+	// tpotTracker, whose observations are per stream event.
+	tpotTokenTracker *slidingWindowTracker
+
 	tpotPublished atomic.Pointer[attrlatency.TPOTPercentiles]
 }
 
@@ -348,8 +353,9 @@ func (p *Observer) stateFor(endpointID string) *endpointState {
 		return state
 	}
 	state = &endpointState{
-		tracker:     newSlidingWindowTracker(p.cfg.windowSize),
-		tpotTracker: newSlidingWindowTracker(p.cfg.windowSize),
+		tracker:          newSlidingWindowTracker(p.cfg.windowSize),
+		tpotTracker:      newSlidingWindowTracker(p.cfg.windowSize),
+		tpotTokenTracker: newSlidingWindowTracker(p.cfg.windowSize),
 	}
 	p.state[endpointID] = state
 	return state
@@ -397,6 +403,19 @@ func (p *Observer) recordTpot(endpointID string, tpotSeconds float64, inflightAt
 	return true
 }
 
+// recordTpotToken stores one completed request's exact per-token latency for an
+// endpoint and reports whether the endpoint is still tracked.
+func (p *Observer) recordTpotToken(endpointID string, tpotSeconds float64, inflightAtDispatch int64, at time.Time) bool {
+	state, ok := p.lookup(endpointID)
+	if !ok {
+		return false
+	}
+	state.mu.Lock()
+	state.tpotTokenTracker.add(tpotSeconds, inflightAtDispatch, at)
+	state.mu.Unlock()
+	return true
+}
+
 type observerDebugState struct {
 	Endpoints      []endpointDebugState `json:"endpoints"`
 	TotalEndpoints int                  `json:"totalEndpoints"`
@@ -424,6 +443,8 @@ type endpointDebugState struct {
 	TypicalTPOTSeconds    float64 `json:"highTpotSeconds"`
 	TPOTInflightAtLow     float64 `json:"tpotInflightAtLow"`
 	TPOTInflightAtTypical float64 `json:"tpotInflightAtHigh"`
+	TPOTTokenAverage      float64 `json:"tpotTokenAverage"`
+	TPOTTokenAverageCount int     `json:"tpotTokenAverageN"`
 }
 
 // DumpState implements [fwkplugin.StateDumper] for /debug/plugins/state.
@@ -467,6 +488,8 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 			entry.TypicalTPOTSeconds = snapshot.TypicalLoadTPOT
 			entry.TPOTInflightAtLow = snapshot.InflightAtLowLoad
 			entry.TPOTInflightAtTypical = snapshot.InflightAtTypicalLoad
+			entry.TPOTTokenAverage = snapshot.TokenAverageTPOT
+			entry.TPOTTokenAverageCount = snapshot.TokenAverageCount
 		}
 		dump.Endpoints = append(dump.Endpoints, entry)
 	}

@@ -59,6 +59,21 @@ type TPOTPercentiles struct {
 	// Threshold copied from the producer's minRequests, so consumers need no
 	// separate parameter to interpret RecentObservationCount and Observations.
 	CalibrationThreshold int
+
+	// TokenAverageTPOT is the mean over the same window of each completed
+	// request's per-token latency, measured with the exact output-token count the
+	// response reported: (complete - firstToken) / (outputTokens - 1).
+	//
+	// The fields above are per stream event and cover every streaming request;
+	// this one is per token and only covers requests whose response carried a
+	// usage block. Keeping the two apart matters: they answer different questions
+	// and mixing them in one distribution would make both percentiles meaningless.
+	// Compare this value with the request TPOT metric, which divides by the same
+	// token count; the event-based value will differ from it by roughly the ratio
+	// of stream events to tokens.
+	TokenAverageTPOT float64
+	// TokenAverageCount is how many completed requests fed TokenAverageTPOT.
+	TokenAverageCount int
 }
 
 // Floor returns the service floor, or zero when the endpoint is cold.

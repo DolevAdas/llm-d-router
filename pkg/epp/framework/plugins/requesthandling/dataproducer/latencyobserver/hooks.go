@@ -195,6 +195,7 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 		p.observeTokenGap(ctx, request.RequestID, response.StreamedEvents)
 	}
 	if response.EndOfStream {
+		p.observeTokenAverage(ctx, request.RequestID, response)
 		p.PluginState.Delete(request.RequestID)
 	}
 }
@@ -256,6 +257,43 @@ func (p *Observer) observeTokenGap(ctx context.Context, requestID string, events
 		}
 		debugLogger.Info("tpot-observation", "requestID", requestID, "endpoint", progress.endpointID,
 			"tpotSeconds", tpot, "events", delta, "inflightAtDispatch", progress.inflight)
+	}
+}
+
+// observeTokenAverage records one completed request's per-token latency under
+// the exact denominator the response reported, so the snapshot carries a value
+// comparable with the request TPOT metric alongside the per-event anchors.
+//
+// The formula matches that metric: the decode span is the completion time less
+// the first token time, since the wait before the first token is TTFT and not
+// decode. A response without a usage block has no exact count and is skipped;
+// so is one whose reported count or timestamps cannot describe a decode span.
+func (p *Observer) observeTokenAverage(ctx context.Context, requestID string, response *fwkrh.Response) {
+	tokens := response.Usage.CompletionTokens
+	if !response.Streaming || tokens <= 1 {
+		return
+	}
+	first, complete := response.FirstTokenTimestamp, response.CompleteTimestamp
+	if first.IsZero() || !complete.After(first) {
+		return
+	}
+	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
+	if err != nil {
+		return
+	}
+
+	tpot := complete.Sub(first).Seconds() / float64(tokens-1)
+	if !p.recordTpotToken(dispatch.endpointID, tpot, dispatch.inflight, complete) {
+		if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+			debugLogger.Info("Dropped exact TPOT observation for a deleted endpoint", "requestID", requestID,
+				"endpoint", dispatch.endpointID)
+		}
+		return
+	}
+
+	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+		debugLogger.Info("tpot-token-average", "requestID", requestID, "endpoint", dispatch.endpointID,
+			"tpotSeconds", tpot, "outputTokens", tokens, "inflightAtDispatch", dispatch.inflight)
 	}
 }
 

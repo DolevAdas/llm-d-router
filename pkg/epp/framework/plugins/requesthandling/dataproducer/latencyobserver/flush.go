@@ -163,6 +163,17 @@ func (s *endpointState) flushTpot(now time.Time, cfg resolvedConfig) *attrlatenc
 
 	s.rollTpotBucket(now, cfg)
 	snapshot.FloorTPOT = s.tpotFloor
+
+	// Exact-denominator values stay out of the anchors above: the two windows
+	// count different things, so only the mean is published from this one.
+	if exact := s.tpotTokenTracker.window(now, cfg.maxObservationAge, cfg.maxRequests); len(exact) > 0 {
+		var sum float64
+		for _, o := range exact {
+			sum += o.value
+		}
+		snapshot.TokenAverageTPOT = sum / float64(len(exact))
+		snapshot.TokenAverageCount = len(exact)
+	}
 	return snapshot
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -249,6 +250,91 @@ func TestResponseBody(t *testing.T) {
 		_, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		assert.Error(t, err, "dispatch record must not outlive the request")
 	})
+}
+
+// TestObserveTokenAverage covers the exact-denominator value recorded once per
+// completed request from the usage block. It is deliberately separate from the
+// per-event observations, so the tests check both the value and the exclusions.
+func TestObserveTokenAverage(t *testing.T) {
+	ctx := context.Background()
+
+	first, complete := time.Now(), time.Now().Add(2*time.Second)
+	completeResponse := func(streaming bool, tokens int) *fwkrh.Response {
+		return &fwkrh.Response{
+			EndOfStream:         true,
+			Streaming:           streaming,
+			Usage:               fwkrequest.Usage{CompletionTokens: tokens},
+			FirstTokenTimestamp: first,
+			CompleteTimestamp:   complete,
+		}
+	}
+
+	t.Run("records the decode span per reported token", func(t *testing.T) {
+		p := newObserver(t)
+		p.stateFor(testEndpointID)
+		p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
+			endpointID: testEndpointID, inflight: 4, dispatchedAt: first,
+		})
+
+		// 2s of decode over 4 tokens is 3 gaps, so 2/3 s per token.
+		p.ResponseBody(ctx, newRequest(), completeResponse(true, 4), nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		exact := state.tpotTokenTracker.window(time.Now(), time.Hour, 0)
+		require.Len(t, exact, 1)
+		assert.InDelta(t, 2.0/3.0, exact[0].value, 1e-6)
+		assert.Equal(t, int64(4), exact[0].inflight, "carries the load pinned at dispatch")
+		assert.Zero(t, state.tpotObservations, "the exact value must not enter the per-event window")
+	})
+
+	t.Run("publishes the mean of the exact values", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
+		now := time.Now()
+		p.stateFor(testEndpointID)
+		p.recordTpotToken(testEndpointID, 0.10, 1, now)
+		p.recordTpotToken(testEndpointID, 0.20, 1, now)
+
+		flushAt(p, now.Add(time.Second))
+
+		s := p.stateFor(testEndpointID).tpotPublished.Load()
+		require.NotNil(t, s)
+		assert.Equal(t, 2, s.TokenAverageCount)
+		assert.InDelta(t, 0.15, s.TokenAverageTPOT, 1e-9)
+	})
+
+	tests := map[string]*fwkrh.Response{
+		"no usage block":        completeResponse(true, 0),
+		"a single output token": completeResponse(true, 1),
+		"not streamed upstream": func() *fwkrh.Response { r := completeResponse(true, 5); r.Streaming = false; return r }(),
+		"no first-token stamp": func() *fwkrh.Response {
+			r := completeResponse(true, 5)
+			r.FirstTokenTimestamp = time.Time{}
+			return r
+		}(),
+		"completion not after first token": func() *fwkrh.Response {
+			r := completeResponse(true, 5)
+			r.CompleteTimestamp = first
+			return r
+		}(),
+	}
+	for name, response := range tests {
+		t.Run("records nothing for "+name, func(t *testing.T) {
+			p := newObserver(t)
+			p.stateFor(testEndpointID)
+			p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
+				endpointID: testEndpointID, inflight: 4, dispatchedAt: first,
+			})
+
+			p.observeTokenAverage(ctx, "req-1", response)
+
+			state := p.stateFor(testEndpointID)
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			assert.Zero(t, len(state.tpotTokenTracker.window(time.Now(), time.Hour, 0)))
+		})
+	}
 }
 
 // TestResponseBodyTPOT covers the per-token-gap observations the scorer's TPOT

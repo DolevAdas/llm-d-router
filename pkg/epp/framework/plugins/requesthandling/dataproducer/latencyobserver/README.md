@@ -34,6 +34,7 @@ It builds on the request-control hooks and publishes statistics as a datalayer a
 | `PreRequest` | Record the endpoint decision to enable capturing endpoint statistics |
 | `ResponseBody`, first chunk | Capture TTFT and append it to that endpoint's observation window; seed the per-stream progress record |
 | `ResponseBody`, later chunks | Capture the gap since the previous chunk, divided by the stream events it carried, as a per-token observation |
+| `ResponseBody`, last chunk | Capture the request's exact per-token latency from the reported output-token count, when the response carries a usage block |
 | `Dispatch` | Every `intervalDuration`, recompute the percentiles and publish both snapshots |
 
 The latency producer reads the in-flight request count from the `inflight-load-producer`'s counters.
@@ -116,6 +117,22 @@ that batches tokens into one event deflates it, so the result is normalized time
 the sense the `normalized-time-per-output-token` metric uses, not a measured token interval. A parser
 that counts no stream events produces no TPOT observations at all.
 
+### Per-event and per-token denominators
+
+The stream carries no per-chunk token count: the response record exposes the event count and, at end
+of stream, the reported usage. The snapshot therefore publishes two separate values rather than one
+deflated or one overstated figure.
+
+| Field | Denominator | Coverage |
+|---|---|---|
+| the floor and load anchors | stream events per chunk | every streaming request |
+| `TokenAverageTPOT` / `TokenAverageCount` | the reported output-token count, over `(complete - firstToken) / (outputTokens - 1)` | only requests whose response carries a usage block |
+
+The two are never mixed in one distribution, because a request contributes many event-based
+observations and one token-based one. The token-based average divides the same way the request TPOT
+metric does, so it is the value to compare against that metric; the event-based anchors are the ones
+that separate endpoints by load, since they exist for traffic that never reports usage.
+
 ## Load confidence
 
 A percentile over a handful of requests is noise, so `minRequests` gates the snapshot twice: the
@@ -146,7 +163,8 @@ The TPOT snapshot (`TPOTPercentilesDataKey`) carries the same field set over the
 `FloorTPOT`, `WindowFloorTPOT`, `LowLoadTPOT`, `TypicalLoadTPOT`, `InflightAtLowLoad`,
 `InflightAtTypicalLoad`, `RecentObservationCount`, `Observations` and `CalibrationThreshold`, with the
 same semantics. `RecentObservationCount` is named for observations rather than requests because one
-streaming response contributes one per chunk.
+streaming response contributes one per chunk. `TokenAverageTPOT` and `TokenAverageCount` add the
+exact-denominator mean described above.
 
 ## Parameters
 
